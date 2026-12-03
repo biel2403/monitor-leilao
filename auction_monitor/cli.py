@@ -11,7 +11,7 @@ from getpass import getpass
 
 from auction_monitor.api import ApiServer
 from auction_monitor.ai_analysis import check_gemini_model
-from auction_monitor.accounts import Accounts, email_address
+from auction_monitor.accounts import Accounts, email_address, ensure_pilot
 from auction_monitor.analysis_jobs import AnalysisJobs
 from auction_monitor.config import load_settings
 from auction_monitor.database import Database, utc_timestamp
@@ -114,6 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "serve":
         db.migrate()
+        try:
+            ensure_pilot(settings, Accounts(db))
+        except ValueError as exc:
+            parser.error(str(exc))
         scheduler = Scheduler(service, settings.scrape_interval_seconds)
         stop = threading.Event()
         if not settings.separate_workers:

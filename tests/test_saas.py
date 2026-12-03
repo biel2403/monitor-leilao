@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from auction_monitor.accounts import Accounts
+from auction_monitor.accounts import Accounts, ensure_pilot
 from auction_monitor.analysis_jobs import AnalysisJobs
 from auction_monitor.billing import Billing
 from auction_monitor.models import RawLot
@@ -133,6 +133,17 @@ class SaaSIntegrationTest(ApiFixture, unittest.TestCase):
             self.assertEqual(conn.execute("SELECT id FROM lots").fetchone()[0], self.lot)
         finally:
             conn.close()
+
+    def test_pilot_bootstrap_creates_client_without_overwriting_account(self):
+        config = replace(self.settings, pilot_email="Pilot@Example.com", pilot_password=self.password)
+        ensure_pilot(config, self.accounts)
+        customer = self.accounts.authenticate("pilot@example.com", self.password)
+        self.assertEqual(customer["plan"], "pilot")
+        ensure_pilot(replace(config, pilot_password="uma-senha-diferente"), self.accounts)
+        self.assertEqual(self.accounts.authenticate("pilot@example.com", self.password)["id"], customer["id"])
+        self.assertIsNone(self.accounts.authenticate("pilot@example.com", "uma-senha-diferente"))
+        with self.assertRaisesRegex(ValueError, "em conjunto"):
+            ensure_pilot(replace(config, pilot_password=None), self.accounts)
 
 
 class FreitasPaginationTest(unittest.TestCase):

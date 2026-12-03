@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from auction_monitor.config import Settings
 from auction_monitor.database import Database, utc_timestamp
 
 
@@ -284,3 +285,13 @@ class Accounts:
         with self.db.session() as conn:
             row = conn.execute("DELETE FROM customers WHERE id = ? AND stripe_subscription IS NULL AND stripe_checkout IS NULL RETURNING id", (customer_id,)).fetchone()
         return bool(row)
+
+
+def ensure_pilot(settings: Settings, accounts: Accounts) -> None:
+    if not settings.pilot_email and not settings.pilot_password:
+        return
+    if not settings.pilot_email or not settings.pilot_password:
+        raise ValueError("Configure PILOT_EMAIL e PILOT_PASSWORD em conjunto")
+    email = email_address(settings.pilot_email)
+    if accounts.find(email) is None:
+        accounts.create(email, settings.pilot_password, "pilot", verified=True)

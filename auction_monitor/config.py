@@ -56,6 +56,8 @@ class Settings:
     stripe_prices: tuple[str, str, str] = ("", "", "")
     separate_workers: bool = False
     backup_directory: str | None = None
+    pilot_email: str | None = None
+    pilot_password: str | None = None
 
 
 def load_settings() -> Settings:
@@ -91,4 +93,6 @@ def load_settings() -> Settings:
         stripe_prices=tuple(os.getenv(f"STRIPE_PRICE_{plan}", "") for plan in ("BASIC", "PRO", "TEAM")),
         separate_workers=bool_env("SEPARATE_WORKERS", False),
         backup_directory=os.getenv("BACKUP_DIRECTORY") or None,
+        pilot_email=os.getenv("PILOT_EMAIL") or None,
+        pilot_password=os.getenv("PILOT_PASSWORD") or None,
     )
