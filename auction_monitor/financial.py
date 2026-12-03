@@ -38,6 +38,8 @@ def assess_resale(
     detail: dict[str, Any],
     reference: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    if not detail.get("fees_confirmed", True):
+        return {"status": "taxas_indisponiveis", "reference": reference}
     if not reference or not lot.get("year"):
         year = lot.get("year")
         return {"status": "sem_fipe", "discount_percent": (30 if year < 2020 else 20) if year else None}
@@ -47,7 +49,9 @@ def assess_resale(
         float(detail["commission_percent"]),
         float(detail["fixed_fees"]),
     )
-    current_bid = lot.get("current_bid") or lot.get("initial_value")
+    current_bid = lot.get("current_bid")
+    if current_bid is None:
+        current_bid = lot.get("initial_value")
     if current_bid is None:
         return {**calculation, "status": "sem_lance", "reference": reference}
     return {

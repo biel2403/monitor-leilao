@@ -165,6 +165,7 @@ def parse_detail(html: str) -> dict[str, Any]:
 
     commission = None
     fixed_fees = 0.0
+    fees_confirmed = False
     for item in parser.root.tags("li"):
         label = " ".join(item.text().split())
         if "comiss" in label.lower() and "leiloeiro" in label.lower():
@@ -175,6 +176,7 @@ def parse_detail(html: str) -> dict[str, Any]:
             amount = parse_money(label)
             if amount is not None:
                 fixed_fees += amount
+                fees_confirmed = True
     if commission is None:
         raise ValueError("Comissao do lote indisponivel")
     condition_nodes = [
@@ -186,13 +188,14 @@ def parse_detail(html: str) -> dict[str, Any]:
     image_urls = [
         url for url in dict.fromkeys(links)
         if re.search(r"/FOTOS/.*\.(?:jpe?g|png|webp)$", urllib.parse.urlparse(url).path, re.I)
-        and urllib.parse.urlparse(url).hostname.endswith(".freitasleiloeiro.com.br")
+        and (urllib.parse.urlparse(url).hostname or "").endswith(".freitasleiloeiro.com.br")
     ][:4]
     notice_url = next((url for url in links if "/edital/" in urllib.parse.urlparse(url).path.lower()), None)
     return {
         "classification": classification,
         "commission_percent": commission,
         "fixed_fees": fixed_fees,
+        "fees_confirmed": fees_confirmed,
         "condition_text": condition_text,
         "image_urls": image_urls,
         "notice_url": notice_url,
@@ -202,7 +205,7 @@ def parse_detail(html: str) -> dict[str, Any]:
 class FreitasScraper(AuctionScraper):
     source_name = "Freitas Leiloeiro"
 
-    def __init__(self, max_pages: int = 50, delay_seconds: float = 1.0):
+    def __init__(self, max_pages: int = 500, delay_seconds: float = 1.0):
         self.max_pages = max_pages
         self.delay_seconds = delay_seconds
 
@@ -216,22 +219,31 @@ class FreitasScraper(AuctionScraper):
                 f"{LIST_URL}?{query}",
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36", "Accept": "text/html"},
             )
-            with urllib.request.urlopen(request, timeout=20, context=context) as response:
-                html = decode_page(response.read())
-            if "Erro ao tentar retornar os dados" in html:
-                raise ValueError(f"Freitas retornou erro na pagina {page}")
-            page_lots = parse_lots(html)
-            if page == 1 and not page_lots and "Nenhum lote localizado" not in html:
-                raise ValueError("Freitas retornou uma pagina sem cartoes de lote")
-            fresh = [lot for lot in page_lots if lot.external_id not in seen]
-            if not fresh:
-                break
-            lots.extend(fresh)
-            seen.update(lot.external_id for lot in fresh)
-            if len(page_lots) < 12:
-                break
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(request, timeout=20, context=context) as response:
+                        html = decode_page(response.read())
+                    if "Erro ao tentar retornar os dados" in html:
+                        raise ValueError(f"Freitas retornou erro na pagina {page}")
+                    page_lots = parse_lots(html)
+                    if not page_lots and "Nenhum lote localizado" not in html:
+                        raise ValueError(f"Freitas retornou a pagina {page} sem cartoes de lote")
+                    break
+                except (OSError, ValueError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(self.delay_seconds * (attempt + 1))
+            if not page_lots:
+                return lots
+            added = len(lots)
+            for lot in page_lots:
+                if lot.external_id not in seen:
+                    lots.append(lot)
+                    seen.add(lot.external_id)
+            if len(lots) == added:
+                return lots
             time.sleep(self.delay_seconds)
-        return lots
+        raise ValueError(f"Limite de {self.max_pages} paginas atingido antes do fim da listagem")
 
     def fetch_detail(self, url: str) -> dict[str, Any]:
         parsed = urllib.parse.urlparse(url)

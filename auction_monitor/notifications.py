@@ -38,8 +38,8 @@ class TelegramNotifier:
                     return False, f"HTTP {response.status}"
             return True, None
         except Exception as exc:  # external service boundary
-            logger.warning("Falha ao enviar Telegram: %s", exc)
-            return False, str(exc)
+            logger.warning("Falha ao enviar Telegram: %s", type(exc).__name__)
+            return False, type(exc).__name__
 
 
 class EmailNotifier:
@@ -65,8 +65,8 @@ class EmailNotifier:
                 smtp.send_message(email)
             return True, None
         except Exception as exc:  # external service boundary
-            logger.warning("Falha ao enviar e-mail: %s", exc)
-            return False, str(exc)
+            logger.warning("Falha ao enviar e-mail: %s", type(exc).__name__)
+            return False, type(exc).__name__
 
 
 def build_notifiers(settings: Settings) -> dict[str, Notifier]:

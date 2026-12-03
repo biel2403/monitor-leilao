@@ -28,11 +28,19 @@ class Scheduler:
             self._thread.join(timeout=5)
 
     def _loop(self) -> None:
+        next_run = 0.0
         while not self._stop.is_set():
             try:
-                stats = self.service.run_once()
-                logger.info("Ciclo concluido: %s", stats)
+                db = self.service.db
+                request = db.get_json_setting("collection_requested")
+                if time.monotonic() >= next_run or (request and request != db.get_json_setting("collection_completed")):
+                    stats = self.service.run_once()
+                    if not stats.get("running"):
+                        db.set_json_setting("collection_completed", request)
+                        logger.info("Ciclo concluído: %s", stats)
+                    next_run = time.monotonic() + self.interval_seconds
             except Exception:
                 logger.exception("Falha no ciclo agendado")
-            self._stop.wait(self.interval_seconds)
+                next_run = time.monotonic() + self.interval_seconds
+            self._stop.wait(5)
 

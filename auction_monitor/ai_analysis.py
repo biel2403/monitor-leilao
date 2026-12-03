@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from auction_monitor.fipe import NoRedirect
 from auction_monitor.scrapers.freitas import trusted_context
 
 
@@ -64,7 +65,7 @@ def evidence_payload(lot: dict[str, Any], detail: dict[str, Any], financial: dic
         "current_bid": lot.get("current_bid") or lot.get("initial_value"),
         "classification": detail["classification"],
         "commission_percent": detail["commission_percent"],
-        "fixed_fees": detail["fixed_fees"],
+        "fixed_fees": detail["fixed_fees"] if detail.get("fees_confirmed", True) else None,
         "conditions": str(detail.get("condition_text") or "")[:7000],
         "financial": financial or {},
         "notice_url": detail.get("notice_url"),
@@ -94,7 +95,8 @@ def _gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
 def _image_part(url: str) -> dict[str, Any] | None:
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "AuctionMonitor/1.0"})
-        with urllib.request.urlopen(request, timeout=15, context=trusted_context()) as response:
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=trusted_context()))
+        with opener.open(request, timeout=15) as response:
             raw = response.read(5_000_001)
             if len(raw) > 5_000_000:
                 return None
@@ -128,9 +130,9 @@ def build_gemini_request(criteria: str, model: str, evidence: dict[str, Any]) ->
 def _request_gemini_model(criteria: str, model: str, api_key: str, evidence: dict[str, Any]) -> dict[str, Any]:
     body = json.dumps(build_gemini_request(criteria, model, evidence), ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model, safe='')}:generateContent?key={urllib.parse.quote(api_key, safe='')}",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model, safe='')}:generateContent",
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         method="POST",
     )
     try:
@@ -155,29 +157,33 @@ def _request_gemini_model(criteria: str, model: str, api_key: str, evidence: dic
         report = json.loads(content)
     except json.JSONDecodeError as exc:
         raise ValueError(f"A IA retornou um JSON incompleto (posicao {exc.pos})") from None
-    if report.get("decision") not in {"descartar", "investigar", "potencial"}:
+    if not isinstance(report, dict) or report.get("decision") not in {"descartar", "investigar", "potencial"}:
         raise ValueError("A IA retornou uma decisão inválida")
+    for field in ("criteria_applied", "risks", "strengths", "missing_information"):
+        values = report.get(field)
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            raise ValueError("A IA retornou uma análise incompleta")
+    if not isinstance(report.get("summary"), str):
+        raise ValueError("A IA retornou uma análise incompleta")
     return report
 
 
 def analyze_with_gemini(criteria: str, model: str, api_key: str, evidence: dict[str, Any]) -> dict[str, Any]:
-    # Modelos gratuitos podem ficar temporariamente lotados. Tenta a preferência
-    # configurada e segue para modelos Gemini atuais antes de devolver erro.
-    models = []
-    for candidate in (model, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest"):
-        if candidate and candidate not in models:
-            models.append(candidate)
-    failures = []
-    for candidate in models:
-        try:
-            return _request_gemini_model(criteria, candidate, api_key, evidence)
-        except ValueError as exc:
-            message = str(exc)
-            failures.append(f"{candidate}: {message}")
-            retryable = any(
-                marker in message.lower()
-                for marker in ("503", "unavailable", "high demand", "429", "rate", "no longer available", "not found", "conectar", "json incompleto")
-            )
-            if not retryable:
-                raise
-    raise ValueError(f"Modelos Gemini indisponiveis no momento. {failures[-1] if failures else ''}".strip())
+    return _request_gemini_model(criteria, model, api_key, evidence)
+
+
+def check_gemini_model(model: str, api_key: str) -> str:
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model, safe='')}",
+        headers={"x-goog-api-key": api_key},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"O Gemini não confirmou o modelo {model} (HTTP {exc.code})") from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        raise ValueError("Não foi possível verificar o modelo no Gemini") from None
+    if "generateContent" not in result.get("supportedGenerationMethods", []):
+        raise ValueError("O modelo configurado não aceita geração de conteúdo")
+    return model

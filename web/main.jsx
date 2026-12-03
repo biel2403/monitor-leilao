@@ -1,18 +1,22 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AnimatePresence, motion } from "framer-motion";
+import { AccountPanel, Dialog, Login, exportCsv } from "./saas.jsx";
 
 const money = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 const navigation = [
-  { id: "opportunities", label: "Oportunidades", note: "Aprovados pela IA", icon: "signal" },
-  { id: "lots", label: "Todos os lotes", note: "Catálogo monitorado", icon: "grid" },
-  { id: "config", label: "Configurações", note: "Régua de análise", icon: "sliders" },
+  { id: "opportunities", label: "Oportunidades", icon: "signal" },
+  { id: "lots", label: "Todos os lotes", icon: "grid" },
+  { id: "config", label: "Configurações", icon: "sliders" },
 ];
 
 async function api(path, options = {}) {
-  const response = await fetch(path, options);
+  const response = await fetch(path, { credentials: "same-origin", ...options });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || body.errors?.join(", ") || `Erro ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(body.error || body.errors?.join(", ") || `Erro ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return body;
 }
 
@@ -33,7 +37,7 @@ function cost(item) {
   const bid = item.current_bid ?? item.initial_value;
   const detail = item.detail;
   if (bid == null) return { total: null, note: "Lance não informado" };
-  if (!detail || detail.commission_percent == null || detail.fixed_fees == null) return { total: null, note: `Lance ${asMoney(bid)}` };
+  if (!detail?.fees_confirmed || detail.commission_percent == null || detail.fixed_fees == null) return { total: null, note: "Taxas indisponíveis" };
   const commission = Number(bid) * Number(detail.commission_percent) / 100;
   return { total: Number(bid) + commission + Number(detail.fixed_fees), note: `Taxas conhecidas ${asMoney(commission + Number(detail.fixed_fees))}` };
 }
@@ -45,7 +49,6 @@ function Icon({ name, size = 16 }) {
     sliders: <><path d="M4 5h16" /><path d="M4 12h16" /><path d="M4 19h16" /><circle cx="9" cy="5" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="11" cy="19" r="2" /></>,
     refresh: <><path d="M20 11a8 8 0 0 0-14.7-4L3 10" /><path d="M3 5v5h5" /><path d="M4 13a8 8 0 0 0 14.7 4L21 14" /><path d="M21 19v-5h-5" /></>,
     search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></>,
-    close: <><path d="m6 6 12 12" /><path d="m18 6-12 12" /></>,
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
 }
@@ -54,20 +57,16 @@ function StatusPill({ children, tone = "neutral" }) {
   return <span className={`status-pill status-${tone}`}><span className="status-pill-dot" />{children}</span>;
 }
 
-function VehicleIdentity({ item, compact = false }) {
+function VehicleIdentity({ item }) {
   const image = item.images?.[0] || item.detail?.image_urls?.[0];
-  return <div className={`vehicle-identity ${compact ? "vehicle-identity-compact" : ""}`}>
+  return <div className="vehicle-identity">
     {image ? <img src={image} alt="" loading="lazy" /> : <span className="vehicle-placeholder" aria-hidden="true">N/D</span>}
     <div className="vehicle-copy"><a href={item.url} target="_blank" rel="noreferrer" title={item.title}>{item.title}</a><small>{[item.year, item.mileage ? `${Number(item.mileage).toLocaleString("pt-BR")} km` : null, locationText(item)].filter(Boolean).join(" · ")}</small></div>
   </div>;
 }
 
-function Metric({ label, value, detail, accent = false }) {
-  return <div className={`metric ${accent ? "metric-accent" : ""}`}><span className="metric-label">{label}</span><strong>{value}</strong><small>{detail}</small></div>;
-}
-
-function CandidateRow({ item }) {
-  const current = item.current_bid || item.initial_value;
+function CandidateRow({ item, onReport }) {
+  const current = item.current_bid ?? item.initial_value;
   const maxBid = item.financial?.max_bid;
   const room = maxBid != null && current != null ? Number(maxBid) - Number(current) : null;
   return <tr>
@@ -76,137 +75,323 @@ function CandidateRow({ item }) {
     <td className="money-cell"><strong>{asMoney(item.known_total)}</strong><small>{item.detail?.commission_percent != null ? `${item.detail.commission_percent}% + ${asMoney(item.detail.fixed_fees)}` : "taxas não informadas"}</small></td>
     <td className="money-cell"><strong>{asMoney(item.financial?.fipe_value || item.financial?.reference?.fipe_value)}</strong><small>teto {asMoney(maxBid)}</small></td>
     <td className="money-cell"><strong className={room != null && room >= 0 ? "positive" : "warning"}>{room == null ? "—" : asMoney(room)}</strong><small>folga até o teto</small></td>
-    <td className="analysis-cell"><StatusPill tone="good">Bom negócio</StatusPill><small title={item.ai_analysis?.summary}>{item.ai_analysis?.summary || "Aprovado pela régua"}</small></td>
+    <td className="analysis-cell"><StatusPill tone="good">Bom negócio</StatusPill><small title={item.ai_analysis?.summary}>{item.ai_analysis?.summary || "Aprovado pela régua"}</small><button className="text-action" onClick={onReport}>Ver análise</button></td>
     <td className="date-cell">{asDate(item.closes_at)}</td>
   </tr>;
 }
 
-function LotCard({ item, onAnalyze, onOpenAnalysis, busy }) {
-  const estimated = cost(item);
-  const current = item.current_bid || item.initial_value;
-  const analyzed = Boolean(item.ai_analysis);
-  const fipe = item.fipe_reference?.fipe_value;
+function LotCard({ item, admin, onAction, busy, comparable }) {
+  const estimate = cost(item);
+  const current = item.current_bid ?? item.initial_value;
+  const reference = item.fipe_reference;
   const image = item.images?.[0] || item.detail?.image_urls?.[0];
-  const classification = item.detail?.classification || "Classificação não informada";
-  const canAnalyze = item.analysis_supported !== false;
-  const vehicleMeta = [item.year, item.mileage ? `${Number(item.mileage).toLocaleString("pt-BR")} km` : null, locationText(item)].filter(Boolean).join(" · ");
+  const meta = [item.year, item.mileage ? Number(item.mileage).toLocaleString("pt-BR") + " km" : null, locationText(item)].filter(Boolean).join(" · ");
   return <article className="lot-card">
-    <div className="lot-card-image">{image ? <img src={image} alt="" loading="lazy" /> : <span>IMAGEM N/D</span>}<span className={`lot-card-badge ${item.status === "ABERTO PARA LANCES" ? "badge-good" : "badge-neutral"}`}>{item.status || "Status não informado"}</span></div>
+    <div className="lot-card-image">
+      {image ? <img src={image} alt="" loading="lazy" /> : <span>Imagem indisponível</span>}
+      <span className={`lot-card-badge ${!item.stale && item.status === "ABERTO PARA LANCES" ? "badge-good" : "badge-neutral"}`}>
+        {item.no_longer_listed ? "Fora da listagem atual" : item.stale ? "Dados desatualizados" : item.status || "Status não informado"}
+      </span>
+    </div>
     <div className="lot-card-body">
-      <div className="lot-card-topline"><span>{item.source_site || "Fonte não informada"}</span><span>{classification}</span></div>
-      <div className="lot-card-title"><a href={item.url} target="_blank" rel="noreferrer" title={item.title}>{item.title}</a><small>{vehicleMeta}</small></div>
-      <div className="lot-card-finance"><div className="lot-value"><span>Lance atual</span><strong>{asMoney(current)}</strong></div><div className="lot-value lot-value-emphasis"><span>Custo final</span><strong>{estimated.total == null ? "—" : asMoney(estimated.total)}</strong><small>{estimated.note}</small></div><div className="lot-value"><span>FIPE</span><strong>{fipe == null ? "—" : asMoney(fipe)}</strong><small>{fipe == null ? "Ainda não consultada" : "Valor consultado"}</small></div></div>
-      <div className="lot-card-footer"><div className="lot-card-status">{analyzed ? <StatusPill tone={item.analysis_status === "bom_negocio" ? "good" : "pending"}>{item.analysis_status === "bom_negocio" ? "Bom negócio" : item.ai_analysis.decision}</StatusPill> : <span className="analysis-pending">{canAnalyze ? "Análise pendente" : "Análise disponível apenas para carros"}</span>}<small>Encerra {asDate(item.closes_at)}</small></div><button className="analyze-button" disabled={busy || !canAnalyze} onClick={() => analyzed ? onOpenAnalysis(item) : onAnalyze(item)}>{busy ? "Analisando..." : analyzed ? "Ver análise" : canAnalyze ? "Analisar com IA" : "Indisponível"}</button></div>
+      <div className="lot-card-topline"><span>{item.source_site}</span><span>{item.detail?.classification || "Sem classificação"}</span></div>
+      <div className="lot-card-title"><a href={item.url} target="_blank" rel="noreferrer">{item.title}</a><small>{meta}</small></div>
+      <div className="lot-card-finance">
+        <div className="lot-value"><span>{item.current_bid == null ? "Lance inicial" : "Lance atual"}</span><strong>{current == null ? "—" : asMoney(current)}</strong></div>
+        <div className="lot-value lot-value-emphasis"><span>Custo conhecido</span><strong>{estimate.total == null ? "—" : asMoney(estimate.total)}</strong><small>{item.fees_stale ? "Taxas desatualizadas" : estimate.note}</small></div>
+        <div className="lot-value"><span>FIPE</span><strong>{reference ? asMoney(reference.fipe_value) : "—"}</strong><small>{reference ? (reference.match_exact ? reference.reference_month : "Versão a confirmar") : "Sem referência"}</small></div>
+      </div>
+      <div className="lot-card-footer">
+        <div className="lot-card-status"><span className="analysis-pending">{item.analysis_status === "bom_negocio" ? "Bom negócio" : item.analysis_outdated ? "Análise desatualizada" : item.ai_analysis ? "Análise disponível" : "Análise pendente"}</span><small>Encerra {asDate(item.closes_at)}</small></div>
+        {item.analysis_supported && <button className="analyze-button" disabled={busy} onClick={() => onAction(item.ai_analysis ? "report" : "analyze", item)}>
+          {busy ? "Em análise…" : item.ai_analysis ? "Ver análise" : "Analisar com IA"}
+        </button>}
+      </div>
+      <div className="lot-actions">
+        {!admin && <button type="button" className="text-action" aria-pressed={item.favorite} onClick={() => onAction("favorite", item)}>{item.favorite ? "Remover favorito" : "Favoritar"}</button>}
+        <button type="button" className="text-action" aria-pressed={comparable} onClick={() => onAction("compare", item)}>{comparable ? "Remover da comparação" : "Comparar"}</button>
+        <button type="button" className="text-action" onClick={() => onAction("history", item)}>Histórico</button>
+      </div>
     </div>
   </article>;
 }
 
-function AnalysisDialog({ item, onClose }) {
-  if (!item?.ai_analysis) return null;
+function Report({ item, onClose }) {
   const report = item.ai_analysis;
-  const decisionLabel = report.decision === "potencial" ? "Bom negócio" : report.decision === "descartar" ? "Descartar" : "Investigar";
-  const decisionTone = report.decision === "potencial" ? "good" : "pending";
-  const list = (values) => Array.isArray(values) && values.length ? values : ["Nenhuma informação registrada."];
-  return <motion.div className="analysis-dialog-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <motion.section className="analysis-dialog" role="dialog" aria-modal="true" aria-labelledby="analysis-dialog-title" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 14 }}>
-      <header className="analysis-dialog-header"><div><span className="section-code">LEITURA DA IA</span><h2 id="analysis-dialog-title">{item.title}</h2><p>{item.source_site || "Fonte não informada"} · {item.year || "Ano não informado"}</p></div><button className="icon-button" type="button" aria-label="Fechar análise" onClick={onClose}><Icon name="close" size={18} /></button></header>
-      <div className="analysis-dialog-summary"><StatusPill tone={decisionTone}>{decisionLabel}</StatusPill><span>Confiança {report.confidence || "não informada"}</span></div>
-      <p className="analysis-dialog-lead">{report.summary || "A IA não forneceu um resumo para este anúncio."}</p>
-      <div className="analysis-dialog-grid">
-        <section><h3>Critérios aplicados</h3><ul>{list(report.criteria_applied).map((value, index) => <li key={`criteria-${index}`}>{value}</li>)}</ul></section>
-        <section><h3>Pontos positivos</h3><ul>{list(report.strengths).map((value, index) => <li key={`strength-${index}`}>{value}</li>)}</ul></section>
-        <section><h3>Riscos</h3><ul>{list(report.risks).map((value, index) => <li key={`risk-${index}`}>{value}</li>)}</ul></section>
-        <section><h3>Informações pendentes</h3><ul>{list(report.missing_information).map((value, index) => <li key={`missing-${index}`}>{value}</li>)}</ul></section>
-      </div>
-      <footer className="analysis-dialog-footer"><span>Resultado salvo no catálogo</span><button className="button-secondary" type="button" onClick={onClose}>Fechar</button></footer>
-    </motion.section>
-  </motion.div>;
+  const groups = [
+    ["Critérios aplicados", report.criteria_applied],
+    ["Pontos positivos", report.strengths],
+    ["Riscos", report.risks],
+    ["Informações pendentes", report.missing_information],
+  ];
+  const decision = ({ potencial: "Potencial de revenda", investigar: "Investigar", descartar: "Descartar" })[report.decision] || report.decision;
+  const finance = [
+    ["Lance", asMoney(item.current_bid ?? item.initial_value)],
+    ["Custo conhecido", asMoney(cost(item).total)],
+    ["FIPE", asMoney(item.fipe_reference?.fipe_value)],
+    ["Lance máximo", asMoney(item.financial?.max_bid)],
+    ["Mediana de mercado", asMoney(item.market?.median)],
+  ];
+  return <Dialog title={item.title} onClose={onClose} print>
+    <p>{decision} · Confiança {report.confidence || "não informada"}</p>
+    <p>{report.summary}</p>
+    <dl className="report-finance">{finance.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+    {item.market?.sample_count != null && <p>{item.market.sample_count} anúncios de {item.market.trim}. Consulta em {asDate(item.market.collected_at)}. Os valores são preços anunciados.</p>}
+    {item.fipe_reference && !item.fipe_reference.match_exact && <p>Confirme a versão antes de usar esta referência da FIPE.</p>}
+    <div className="analysis-dialog-grid">{groups.map(([label, values]) => <section key={label}><h3>{label}</h3>{values?.length ? <ul>{values.map((value, index) => <li key={index}>{value}</li>)}</ul> : <p>Sem informações registradas.</p>}</section>)}</div>
+    <div className="inline-actions no-print">
+      <button className="button-secondary" onClick={() => window.print()}>Imprimir / salvar PDF</button>
+      <button className="button-secondary" onClick={() => exportCsv("analise-lote-" + item.id, [["Campo", "Valor"], ["Lote", item.title], ["Avaliação", decision], ["Resumo", report.summary], ...finance, ...groups.map(([label, values]) => [label, (values || []).join(" | ")])])}>Exportar CSV para Excel</button>
+    </div>
+  </Dialog>;
 }
+
+const cleanFilter = { query: "", brand: "", result: "all", classification: "all", alerts: false };
+const pageSize = 36;
+const post = (path, payload = {}) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+const storedDate = (value) => value ? asDate(value.replace(" ", "T") + "Z") : "Ainda não concluída";
+const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
 function App() {
   const [tab, setTab] = useState("opportunities");
-  const [data, setData] = useState({ lots: [], candidates: [], sources: [], ai: null });
+  const [auth, setAuth] = useState(null);
+  const [data, setData] = useState({ lots: [], candidates: [], sources: [], ai: null, collection: {} });
   const [selectedSource, setSelectedSource] = useState("");
-  const [query, setQuery] = useState("");
-  const [brandFilter, setBrandFilter] = useState("");
-  const [resultFilter, setResultFilter] = useState("all");
-  const [classificationFilter, setClassificationFilter] = useState("all");
+  const [filters, setFilters] = useState(cleanFilter);
+  const [count, setCount] = useState(pageSize);
   const [busyId, setBusyId] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [criteria, setCriteria] = useState("");
-  const [analysisItem, setAnalysisItem] = useState(null);
+  const [comparison, setComparison] = useState([]);
+  const [modal, setModal] = useState(null);
+  const sessionVersion = useRef(0);
 
-  useEffect(() => {
-    if (!analysisItem) return undefined;
-    const closeOnEscape = (event) => { if (event.key === "Escape") setAnalysisItem(null); };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [analysisItem]);
-
-  const load = async ({ silent = false } = {}) => {
-    if (!silent) setLoading(true);
-    try {
-      const [lots, candidates, sources, ai] = await Promise.all([api("/api/lots"), api("/api/candidates"), api("/api/sources"), api("/api/ai/status")]);
-      setData({ lots: lots.items, candidates: candidates.items, sources: sources.items, ai });
-      setSelectedSource(sources.selected || sources.items[0]?.key || "");
+  const admin = auth?.role === "admin";
+  const logout = () => {
+    sessionVersion.current += 1;
+    setModal(null);
+    setData({ lots: [], candidates: [], sources: [], ai: null, collection: {} });
+    setComparison([]);
+    setFilters(cleanFilter);
+    setBusyId(null);
+    setTab("opportunities");
+    setAuth((current) => ({ ...current, role: null, authenticated: false }));
+  };
+  const handleError = (error) => {
+    if (error.status === 401) logout();
+    setMessage(error.message);
+  };
+  const load = async (initialize = false) => {
+    const version = sessionVersion.current;
+    const [lots, candidates, sources, ai] = await Promise.all([api("/api/lots"), api("/api/candidates"), api("/api/sources"), api("/api/ai/status")]);
+    if (version !== sessionVersion.current) return null;
+    const next = { lots: lots.items, candidates: candidates.items, sources: sources.items, ai, collection: lots.collection || {} };
+    setData(next);
+    if (initialize) {
+      setSelectedSource(sources.selected);
       setCriteria(ai.criteria || "");
-      setMessage(`Sincronizado agora · ${sources.items.find((s) => s.key === sources.selected)?.name || "nenhum site selecionado"}`);
-    } catch (error) { setMessage(error.message); }
-    finally { if (!silent) setLoading(false); }
+      if (!admin) {
+        const account = await api("/api/account");
+        if (version !== sessionVersion.current) return null;
+        if (account.saved_filter) setFilters({ ...cleanFilter, ...account.saved_filter });
+      }
+      if (new URLSearchParams(window.location.search).has("billing")) {
+        setTab("account");
+        window.history.replaceState(null, "", window.location.pathname);
+      }
+    }
+    return next;
   };
-  useEffect(() => { load(); }, []);
   useEffect(() => {
-    if (tab !== "lots") return undefined;
-    const interval = window.setInterval(() => load({ silent: true }), 5000);
-    return () => window.clearInterval(interval);
-  }, [tab]);
+    api("/api/auth/status").then(setAuth).catch((error) => setAuth({ authenticated: false, error: error.message }));
+  }, []);
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    setLoading(true);
+    load(true).catch(handleError).finally(() => setLoading(false));
+  }, [auth?.authenticated]);
+  useEffect(() => {
+    if (!auth?.authenticated || !["lots", "opportunities"].includes(tab)) return undefined;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || loading) return;
+      try {
+        const collection = await api("/api/collection");
+        if (collection.running || collection.finished_at !== data.collection.finished_at || collection.started_at !== data.collection.started_at) await load();
+      } catch (error) { handleError(error); }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [auth?.authenticated, tab, data.collection, loading]);
 
-  const source = data.sources.find((item) => item.key === selectedSource);
   const brands = useMemo(() => [...new Set(data.lots.map((item) => brandFromTitle(item.title)).filter(Boolean))].sort((a, b) => a.localeCompare(b, "pt-BR")), [data.lots]);
-  const visibleLots = useMemo(() => data.lots.filter((item) => {
-    const matchesSource = !source || item.source_site === source.name || (source.sample && item.source_site === "fixture-local");
-    const needle = query.toLowerCase();
-    const matchesQuery = item.title.toLowerCase().includes(needle) || locationText(item).toLowerCase().includes(needle);
-    const matchesBrand = !brandFilter || brandFromTitle(item.title) === brandFilter;
-    const matchesResult = resultFilter === "all" || (resultFilter === "analyzed" && item.ai_analysis) || (resultFilter === "pending" && !item.ai_analysis) || (resultFilter === "cost" && cost(item).total != null);
-    const matchesClassification = classificationFilter === "all" || classificationGroup(item) === classificationFilter;
-    return matchesSource && matchesQuery && matchesBrand && matchesResult && matchesClassification;
-  }), [data.lots, source, query, brandFilter, resultFilter, classificationFilter]);
-  const lotsWithCost = visibleLots.filter((item) => cost(item).total != null).length;
-  const analyzedLots = visibleLots.filter((item) => item.ai_analysis).length;
-  const currentPage = navigation.find((item) => item.id === tab);
+  const visible = useMemo(() => data.lots.filter((item) => {
+    if (item.no_longer_listed && !["favorites", "archived"].includes(filters.result)) return false;
+    const titleAndPlace = normalizedText(item.title + " " + locationText(item));
+    if (!titleAndPlace.includes(normalizedText(filters.query).trim())) return false;
+    if (filters.brand && brandFromTitle(item.title) !== filters.brand) return false;
+    if (filters.classification !== "all" && classificationGroup(item) !== filters.classification) return false;
+    return { pending: !item.ai_analysis, analyzed: !!item.ai_analysis, cost: cost(item).total != null, favorites: item.favorite, archived: item.no_longer_listed, all: true }[filters.result] ?? true;
+  }), [data.lots, filters]);
+  const compared = data.lots.filter((item) => comparison.includes(item.id));
 
-  const analyze = async (item) => {
-    setBusyId(item.id); setMessage("Consultando anúncio, FIPE e IA...");
-    try { const result = await api(`/api/lots/${item.id}/analyze`, { method: "POST" }); await load(); setAnalysisItem({ ...item, ai_analysis: result.analysis }); setMessage(result.cached ? "Análise recente reaproveitada, sem novo crédito." : "Análise concluída e salva."); }
-    catch (error) { setMessage(error.message); }
-    finally { setBusyId(null); }
+  const updateFilter = (field, value) => {
+    setFilters((previous) => ({ ...previous, [field]: value }));
+    setCount(pageSize);
   };
-  const updateSource = async () => { try { await api("/api/source", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source: selectedSource }) }); await load(); } catch (error) { setMessage(error.message); } };
-  const saveCriteria = async (event) => { event.preventDefault(); try { await api("/api/review-criteria", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ criteria }) }); setMessage("Critérios salvos."); } catch (error) { setMessage(error.message); } };
 
+  const finishJob = async (id, original) => {
+    const version = sessionVersion.current;
+    for (let tries = 0; tries < 150; tries += 1) {
+      if (version !== sessionVersion.current) return;
+      const job = await api("/api/analysis-jobs/" + id);
+      if (version !== sessionVersion.current) return;
+      if (job.status === "failed") throw new Error(job.error);
+      if (job.status === "done") {
+        const next = await load();
+        if (!next || version !== sessionVersion.current) return;
+        const item = next.lots.find((lot) => lot.id === job.lot_id) || original;
+        setModal({ kind: "report", item: { ...item, ...job.result.snapshot, ai_analysis: job.result.analysis } });
+        setMessage(job.result.cached ? "Análise reaproveitada sem gastar crédito." : "Análise concluída.");
+        return;
+      }
+      await wait(2000);
+    }
+    throw new Error("A análise continua na fila. Você pode acompanhar a solicitação em Conta e consumo.");
+  };
+
+  const action = async (kind, item) => {
+    try {
+      if (kind === "report") setModal({ kind, item });
+      if (kind === "compare") {
+        if (!comparison.includes(item.id) && comparison.length >= 4) {
+          setMessage("Compare até quatro lotes por vez.");
+          return;
+        }
+        setComparison((ids) => ids.includes(item.id) ? ids.filter((id) => id !== item.id) : [...ids, item.id]);
+      }
+      if (kind === "favorite") {
+        await post("/api/lots/" + item.id + "/favorite", { favorite: !item.favorite });
+        setData((previous) => ({ ...previous, lots: previous.lots.map((lot) => lot.id === item.id ? { ...lot, favorite: !item.favorite } : lot) }));
+      }
+      if (kind === "history") setModal({ kind, item, history: await api("/api/lots/" + item.id + "/history") });
+      if (kind === "analyze" && busyId === null) {
+        setBusyId(item.id);
+        setMessage("Consultando anúncio, FIPE e IA…");
+        try {
+          const { job_id: id } = await post("/api/lots/" + item.id + "/analyze");
+          await finishJob(id, item);
+        } finally {
+          setBusyId(null);
+        }
+      }
+    } catch (error) { handleError(error); }
+  };
+
+  if (!auth) return <main className="auth-screen"><p role="status">Verificando acesso…</p></main>;
+  if (!auth.authenticated) return <Login api={post} options={auth} initialMessage={auth.error || message} onLogin={(role) => {
+    setMessage("");
+    setAuth((previous) => ({ ...previous, authenticated: true, role }));
+  }} />;
+
+  const changeSource = async (source) => {
+    try {
+      await post("/api/source", { source });
+      setSelectedSource(source);
+      setComparison([]);
+      setCount(pageSize);
+      await load();
+    } catch (error) { handleError(error); }
+  };
+  const refresh = async () => {
+    setLoading(true);
+    try {
+      if (admin) await post("/api/run");
+      await load();
+      setMessage(admin ? "Coleta solicitada. O catálogo será atualizado conforme os dados chegarem." : "Catálogo atualizado.");
+    } catch (error) { handleError(error); }
+    finally { setLoading(false); }
+  };
+  const close = () => setModal(null);
+  const currentPage = navigation.find((page) => page.id === tab)?.label || (admin ? "Administração" : "Conta e consumo");
+  const classifications = [["all", "Todas"], ["financial", "Financeira"], ["small_damage", "Pequena monta"], ["medium_damage", "Média monta"]];
+  const comparisonFields = [
+    ["Ano e local", (item) => [item.year, locationText(item)].filter(Boolean).join(" · ")],
+    ["Classificação", (item) => item.detail?.classification || "Não informada"],
+    ["Lance", (item) => asMoney(item.current_bid ?? item.initial_value)],
+    ["Custo conhecido", (item) => asMoney(cost(item).total)],
+    ["FIPE", (item) => asMoney(item.fipe_reference?.fipe_value)],
+    ["Teto de lance", (item) => asMoney(item.financial?.max_bid)],
+    ["Encerra", (item) => asDate(item.closes_at)],
+  ];
   return <div className="app-frame">
     <aside className="sidebar">
       <div className="sidebar-brand"><span className="brand-mark" /><div><strong>LEILÃO</strong><small>INTELLIGENCE DESK</small></div></div>
-      <div className="sidebar-section-label">Operação</div>
-      <nav className="side-nav" aria-label="Navegação principal">{navigation.slice(0, 2).map((item) => <button key={item.id} className={tab === item.id ? "is-active" : ""} onClick={() => setTab(item.id)}><Icon name={item.icon} /><span><strong>{item.label}</strong><small>{item.note}</small></span></button>)}</nav>
-      <div className="sidebar-section-label sidebar-section-label-spaced">Sistema</div>
-      <nav className="side-nav"><button className={tab === "config" ? "is-active" : ""} onClick={() => setTab("config")}><Icon name="sliders" /><span><strong>Configurações</strong><small>Régua de análise</small></span></button></nav>
-      <div className="sidebar-footer"><div className="system-status"><span className="status-dot" />{data.ai?.configured ? "IA conectada" : "IA pendente"}</div><small>Monitoramento sob demanda</small><span className="sidebar-version">LEILÃO / 01</span></div>
+      <nav className="side-nav" aria-label="Navegação principal">
+        {[...navigation, { id: "account", label: admin ? "Administração" : "Conta e consumo", icon: "sliders" }].map((page) => <button key={page.id} className={tab === page.id ? "is-active" : ""} aria-current={tab === page.id ? "page" : undefined} onClick={() => { setMessage(""); setTab(page.id); }}><Icon name={page.icon} /><strong>{page.label}</strong></button>)}
+      </nav>
+      <div className="sidebar-footer"><button className="button-secondary" onClick={() => post("/api/auth/logout").then(logout).catch(handleError)}>Sair</button></div>
     </aside>
     <div className="workspace">
-      <header className="workspace-header"><div className="header-title"><span className="header-kicker">{currentPage?.note}</span><h1>{currentPage?.label}</h1><p>Compra e revenda de veículos em leilão</p></div><div className="header-actions"><div className="source-control"><label htmlFor="sourceSelect">Fonte</label><select id="sourceSelect" value={selectedSource} onChange={(event) => setSelectedSource(event.target.value)}>{data.sources.map((item) => <option key={item.key} value={item.key}>{item.name}</option>)}</select><button className="button-secondary" onClick={updateSource}>Aplicar</button></div><button className="refresh-button" onClick={load} disabled={loading}><Icon name="refresh" size={15} />{loading ? "Atualizando" : "Atualizar lotes"}</button></div></header>
-      <div className="workspace-status"><span className={loading ? "pulse-dot" : "status-dot"} />{loading ? "Atualizando dados" : message}</div>
-      <main className="main"><AnimatePresence mode="wait">
-        {tab === "opportunities" && <motion.section key="opportunities" className="view" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div className="page-head"><div><span className="section-code">01 / OPERAÇÃO</span><h2>Oportunidades</h2><p className="lead">Anúncios aprovados pela IA dentro da sua margem de revenda e do teto calculado com FIPE.</p></div><div className="count-block"><strong>{data.candidates.length}</strong><span>aprovados</span></div></div><div className="metric-strip"><Metric label="Oportunidades aprovadas" value={data.candidates.length} detail="Dentro da margem" accent /><Metric label="Status da IA" value={data.ai?.configured ? "Ativa" : "Pendente"} detail={`${data.ai?.remaining_today ?? "—"} análises restantes`} /><Metric label="Critério aplicado" value="FIPE" detail="−30% até 2019 · −20% desde 2020" /></div><div className="rule-note"><span className="rule-marker" /><strong>Régua ativa</strong><p>FIPE, comissão e despesas publicadas entram no teto. Transporte, reparos e edital devem ser conferidos antes do lance.</p></div><div className="table-heading"><div><strong>Fila de oportunidades</strong><span>{data.candidates.length ? "Ordenada por aprovação da régua" : "Nenhuma aprovação no catálogo atual"}</span></div><span className="table-heading-source">{source?.name || "Fonte não selecionada"}</span></div><div className="table-scroll"><table className="market-table opportunities-table"><thead><tr><th>Veículo e condição</th><th>Lance atual</th><th>Custo conhecido</th><th>Referência FIPE</th><th>Folga até o teto</th><th>Leitura da IA</th><th>Encerra</th></tr></thead><tbody>{data.candidates.length ? data.candidates.map((item) => <CandidateRow key={item.id} item={item} />) : <tr><td colSpan="7" className="empty-state"><strong>Nenhuma oportunidade aprovada ainda</strong><small>Abra “Todos os lotes” e solicite uma análise quando encontrar um anúncio interessante.</small><button className="text-action" onClick={() => setTab("lots")}>Consultar catálogo</button></td></tr>}</tbody></table></div></motion.section>}
-        {tab === "lots" && <motion.section key="lots" className="view" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div className="page-head catalog-page-head"><div><span className="section-code">02 / MONITORAMENTO</span><h2>Todos os lotes</h2><p className="lead">Compare os anúncios monitorados e peça uma leitura da IA somente quando houver potencial.</p></div><div className="count-block"><strong>{visibleLots.length}</strong><span>resultados</span></div></div><div className="catalog-summary"><span><strong>{data.lots.length}</strong> no catálogo</span><span><strong>{lotsWithCost}</strong> custo conhecido</span><span><strong>{analyzedLots}</strong> analisados</span><span className="catalog-source">{source?.name || "Fonte não selecionada"}</span></div><div className="search-panel"><div className="search-main"><label htmlFor="lotSearch"><Icon name="search" size={14} /> Buscar por veículo ou local</label><input id="lotSearch" type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Jetta, T-Cross, São Paulo..." /></div><label>Marca<select value={brandFilter} onChange={(event) => setBrandFilter(event.target.value)}><option value="">Todas as marcas</option>{brands.map((brand) => <option key={brand} value={brand}>{brand}</option>)}</select></label><label>Mostrar<select value={resultFilter} onChange={(event) => setResultFilter(event.target.value)}><option value="all">Todos os lotes</option><option value="pending">Ainda não analisados</option><option value="analyzed">Já analisados</option><option value="cost">Com custo conhecido</option></select></label><div className="classification-filter"><span>Classificação</span><div className="choice-buttons" role="group" aria-label="Filtrar por classificação"><button type="button" className={classificationFilter === "all" ? "is-selected" : ""} aria-pressed={classificationFilter === "all"} onClick={() => setClassificationFilter("all")}>Todas</button><button type="button" className={classificationFilter === "financial" ? "is-selected" : ""} aria-pressed={classificationFilter === "financial"} onClick={() => setClassificationFilter("financial")}>Financeira</button><button type="button" className={classificationFilter === "medium_damage" ? "is-selected" : ""} aria-pressed={classificationFilter === "medium_damage"} onClick={() => setClassificationFilter("medium_damage")}>Média monta</button><button type="button" className={classificationFilter === "small_damage" ? "is-selected" : ""} aria-pressed={classificationFilter === "small_damage"}>Pequena monta</button></div></div>{(query || brandFilter || resultFilter !== "all" || classificationFilter !== "all") && <button className="button-secondary clear-filters" onClick={() => { setQuery(""); setBrandFilter(""); setResultFilter("all"); setClassificationFilter("all"); }}>Limpar filtros</button>}</div><div className="table-heading"><div><strong>Catálogo de veículos</strong><span>Cards ampliados · valores em BRL · dados ausentes aparecem como “—”</span></div><span className="table-heading-source">{visibleLots.length} de {data.lots.length}</span></div><div className="lot-card-grid">{visibleLots.length ? visibleLots.map((item) => <LotCard key={item.id} item={item} onAnalyze={analyze} onOpenAnalysis={setAnalysisItem} busy={busyId === item.id} />) : <div className="empty-state"><strong>Nenhum lote encontrado</strong><small>Ajuste a busca ou limpe os filtros para consultar o catálogo completo.</small></div>}</div></motion.section>}
-        {tab === "config" && <motion.section key="config" className="view" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div className="page-head"><div><span className="section-code">03 / SISTEMA</span><h2>Configurações</h2><p className="lead">Ajuste a régua usada pela IA para encontrar margem de revenda.</p></div><StatusPill tone={data.ai?.configured ? "good" : "pending"}>{data.ai?.configured ? "IA conectada" : "IA pendente"}</StatusPill></div><div className="settings-shell"><section className="settings-section"><div className="settings-heading"><div><span className="section-code">CRITÉRIO PRINCIPAL</span><h3>Régua de revenda</h3><p>A instrução abaixo é enviada junto dos dados do anúncio, FIPE e taxas conhecidas.</p></div><span className="settings-status">Salva no servidor</span></div><form onSubmit={saveCriteria}><label htmlFor="criteria">Instruções para a análise</label><textarea id="criteria" value={criteria} onChange={(event) => setCriteria(event.target.value)} rows="8" /><div className="form-footer"><small>Defina como a IA deve classificar um lote como bom negócio.</small><button type="submit">Salvar critérios</button></div></form></section><section className="settings-section settings-usage"><div><span className="section-code">CONSUMO</span><h3>Análise sob demanda</h3><p>A análise só acontece quando solicitada no lote. Resultados recentes são reaproveitados para evitar novos créditos.</p></div><div className="usage-readout"><strong>{data.ai?.remaining_today ?? "—"}</strong><span>análises restantes hoje</span></div></section></div></motion.section>}
-      </AnimatePresence></main>
+      <header className="workspace-header"><div className="header-title"><h1>{currentPage}</h1></div>
+        <div className="header-actions">
+          <label className="source-control">Fonte<select aria-label="Fonte do leilão" value={selectedSource} onChange={(event) => changeSource(event.target.value)}>{data.sources.map((source) => <option key={source.key} value={source.key}>{source.name}</option>)}</select></label>
+          <button className="refresh-button" onClick={refresh} disabled={loading}><Icon name="refresh" size={15} />{admin ? "Solicitar coleta" : "Atualizar catálogo"}</button>
+        </div>
+      </header>
+      <div className="workspace-status" role="status">{loading ? "Carregando dados…" : message || (data.collection.running ? "Coleta em andamento" : data.collection.errors ? "Última coleta com falha · " + storedDate(data.collection.last_success_at) : "Última coleta concluída: " + storedDate(data.collection.last_success_at))}</div>
+      <main className="main">
+        {tab === "opportunities" && <section className="view">
+          <div className="page-head"><div><h2>Bons negócios</h2><p className="lead">Lotes aprovados pela IA dentro do teto de revenda.</p></div><div className="count-block"><strong>{data.candidates.length}</strong><span>aprovados</span></div></div>
+          {data.candidates.length ? <div className="table-scroll"><table className="market-table opportunities-table"><thead><tr><th>Veículo e condição</th><th>Lance atual</th><th>Custo conhecido</th><th>Referência FIPE</th><th>Folga até o teto</th><th>Análise</th><th>Encerra</th></tr></thead><tbody>{data.candidates.map((item) => <CandidateRow key={item.id} item={item} onReport={() => action("report", item)} />)}</tbody></table></div> :
+            <div className="empty-state"><strong>Nenhuma oportunidade aprovada</strong><small>Solicite uma análise no catálogo para verificar se um lote cabe na sua régua de revenda.</small><button className="text-action" onClick={() => setTab("lots")}>Consultar catálogo</button></div>}
+        </section>}
+        {tab === "lots" && <section className="view">
+          <div className="page-head"><div><h2>Catálogo de veículos</h2><p className="lead">O custo conhecido inclui o lance, a comissão e as despesas publicadas.</p></div><div className="count-block"><strong>{visible.length}</strong><span>resultados</span></div></div>
+          <div className="catalog-summary"><span><strong>{data.lots.filter((lot) => !lot.no_longer_listed).length}</strong> na listagem atual</span><span><strong>{data.lots.filter((lot) => !lot.no_longer_listed && cost(lot).total != null).length}</strong> com custo conhecido</span>{data.collection.detail_errors > 0 && <span>{data.collection.detail_errors} lotes sem atualização de detalhes</span>}</div>
+          <div className="search-panel">
+            <div className="search-main"><label htmlFor="lotSearch"><Icon name="search" size={14} /> Buscar veículo ou local</label><input id="lotSearch" type="search" value={filters.query} onChange={(event) => updateFilter("query", event.target.value)} placeholder="Marca, modelo ou cidade" /></div>
+            <label>Marca<select value={filters.brand} onChange={(event) => updateFilter("brand", event.target.value)}><option value="">Todas as marcas</option>{brands.map((brand) => <option key={brand}>{brand}</option>)}</select></label>
+            <label>Mostrar<select value={filters.result} onChange={(event) => updateFilter("result", event.target.value)}><option value="all">Todos da listagem atual</option><option value="pending">Análise pendente</option><option value="analyzed">Já analisados</option><option value="cost">Com custo conhecido</option><option value="archived">Fora da listagem atual</option>{!admin && <option value="favorites">Favoritos</option>}</select></label>
+            <div className="classification-filter"><span>Classificação</span><div className="choice-buttons" role="group" aria-label="Filtrar por classificação">
+              {classifications.map(([key, label]) => <button key={key} type="button" className={filters.classification === key ? "is-selected" : ""} aria-pressed={filters.classification === key} onClick={() => updateFilter("classification", key)}>{label}</button>)}
+            </div></div>
+          </div>
+          <div className="inline-actions catalog-actions">
+            <button className="button-secondary" onClick={() => { setFilters(cleanFilter); setCount(pageSize); }}>Limpar filtros</button>
+            {!admin && <><label><input type="checkbox" checked={filters.alerts} onChange={(event) => updateFilter("alerts", event.target.checked)} /> Alertas de novos lotes</label>
+              <button className="button-secondary" onClick={() => post("/api/account/filter", filters).then(() => setMessage("Filtro salvo na conta.")).catch(handleError)}>Salvar filtro</button></>}
+            {compared.length > 0 && <button className="button-secondary" disabled={compared.length < 2} onClick={() => setModal({ kind: "comparison" })}>Comparar selecionados ({compared.length})</button>}
+          </div>
+          <div className="lot-card-grid">{visible.slice(0, count).map((item) => <LotCard key={item.id} item={item} admin={admin} onAction={action} busy={busyId === item.id} comparable={comparison.includes(item.id)} />)}</div>
+          {!visible.length && <div className="empty-state">Nenhum lote encontrado.</div>}
+          {count < visible.length && <button className="button-secondary show-more" onClick={() => setCount((value) => value + pageSize)}>Mostrar mais lotes ({Math.min(count, visible.length)} de {visible.length})</button>}
+        </section>}
+        {tab === "config" && <section className="account-console"><section><h2>Régua de revenda</h2><form onSubmit={(event) => {
+          event.preventDefault();
+          post("/api/review-criteria", { criteria }).then(() => { setMessage("Critérios salvos."); return load(); }).catch(handleError);
+        }}><label htmlFor="criteria">Critérios enviados com os dados do anúncio</label><textarea id="criteria" value={criteria} minLength={20} maxLength={4000} onChange={(event) => setCriteria(event.target.value)} rows="7" required />
+          <button className="button-secondary" type="submit">Salvar critérios</button>
+        </form></section><section><h2>Análise sob demanda</h2><p>Gemini {data.ai?.configured ? "configurado" : "pendente de configuração"} · {data.ai?.remaining_today ?? "—"} análises disponíveis hoje</p></section></section>}
+        {tab === "account" && <AccountPanel api={api} post={post} role={auth.role} formatDate={storedDate} reportError={setMessage} onLogout={logout} onJob={async (job) => {
+          try {
+            const result = await api("/api/analysis-jobs/" + job.id);
+            const lot = data.lots.find((item) => item.id === result.lot_id);
+            if (result.status === "done") setModal({ kind: "report", item: { ...(lot || { id: result.lot_id, title: job.title }), ...result.result.snapshot, ai_analysis: result.result.analysis } });
+            else setMessage(result.error || "A análise está na fila. Atualize o histórico para acompanhar.");
+          } catch (error) { handleError(error); }
+        }} />}
+      </main>
     </div>
-    <AnimatePresence>{analysisItem && <AnalysisDialog item={analysisItem} onClose={() => setAnalysisItem(null)} />}</AnimatePresence>
+    {modal?.kind === "report" && <Report item={modal.item} onClose={close} />}
+    {modal?.kind === "comparison" && <Dialog title="Comparar veículos" onClose={close}><div className="table-scroll"><table className="market-table comparison-table">
+      <thead><tr><th>Dados do lote</th>{compared.map((lot) => <th key={lot.id}><a href={lot.url} target="_blank" rel="noreferrer">{lot.title}</a></th>)}</tr></thead>
+      <tbody>{comparisonFields.map(([label, value]) => <tr key={label}><th scope="row">{label}</th>{compared.map((lot) => <td key={lot.id}>{value(lot)}</td>)}</tr>)}</tbody></table></div></Dialog>}
+    {modal?.kind === "history" && <Dialog title={modal.item.title} onClose={close}><h3>Histórico de lances</h3><div className="table-scroll"><table className="market-table"><thead><tr><th>Data</th><th>Lance</th><th>Quantidade</th></tr></thead><tbody>
+      {modal.history.bids.map((bid, index) => <tr key={index}><td>{storedDate(bid.captured_at)}</td><td>{asMoney(bid.current_bid)}</td><td>{bid.bid_count ?? "—"}</td></tr>)}
+    </tbody></table></div><h3>Mudanças no anúncio</h3>
+      {modal.history.changes.length ? <ul className="alert-list">{modal.history.changes.map((change, index) => <li key={index}><strong>{({ current_bid: "Lance atual", initial_value: "Lance inicial", status: "Status", closes_at: "Encerramento", bid_count: "Quantidade de lances", title: "Título", images: "Imagens" })[change.field_name] || change.field_name}</strong><span>{storedDate(change.changed_at)}</span></li>)}</ul> : <p>Nenhuma mudança registrada.</p>}
+    </Dialog>}
   </div>;
 }
 
 createRoot(document.getElementById("root")).render(<App />);
-

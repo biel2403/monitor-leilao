@@ -1,0 +1,87 @@
+databases:
+  - name: leilao-saas-db
+    plan: 0.1c-256mb
+    region: oregon
+    diskSizeGB: 1
+    ipAllowList: []
+
+services:
+  - type: web
+    name: leilao-saas-web
+    runtime: python
+    plan: 0.5c-512mb
+    region: oregon
+    buildCommand: pip install -r requirements-saas.txt && npm ci && npm run build
+    startCommand: python -m auction_monitor.cli serve
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: leilao-saas-db
+          property: connectionString
+      - key: APP_HOST
+        value: 0.0.0.0
+      - key: APP_PORT
+        value: "10000"
+      - key: APP_API_TOKEN
+        generateValue: true
+      - key: SEPARATE_WORKERS
+        value: "true"
+      - key: REGISTRATION_ENABLED
+        value: "false"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AI_DAILY_LIMIT
+        value: "200"
+      - key: CUSTOMER_DAILY_LIMIT
+        value: "10"
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_BASIC
+        sync: false
+      - key: STRIPE_PRICE_PRO
+        sync: false
+      - key: STRIPE_PRICE_TEAM
+        sync: false
+
+  - type: worker
+    name: leilao-saas-analises
+    runtime: python
+    plan: 0.5c-512mb
+    region: oregon
+    buildCommand: pip install -r requirements-saas.txt
+    startCommand: python -m auction_monitor.cli worker
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: leilao-saas-db
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FIPE_API_TOKEN
+        sync: false
+      - key: REEF_API_KEY
+        sync: false
+      - key: AI_DAILY_LIMIT
+        value: "200"
+      - key: CUSTOMER_DAILY_LIMIT
+        value: "10"
+
+  - type: worker
+    name: leilao-saas-coleta
+    runtime: python
+    plan: 0.5c-512mb
+    region: oregon
+    buildCommand: pip install -r requirements-saas.txt
+    startCommand: python -m auction_monitor.cli collector
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: leilao-saas-db
+          property: connectionString
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
